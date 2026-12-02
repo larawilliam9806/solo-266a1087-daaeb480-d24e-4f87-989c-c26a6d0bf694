@@ -3,6 +3,7 @@
 用法：
     python examples/run_demo.py            # 直接请求本机已启动的 API
     python examples/run_demo.py --local    # 不走 HTTP，直接调用引擎
+    python examples/run_demo.py --float32  # HTTP 调用 full 模式的 float32 试跑
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ def build_payload(seed: int = 42, n_batches: int = 4) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--local", action="store_true", help="直接调用引擎，不走 HTTP")
+    parser.add_argument("--float32", action="store_true",
+                        help="HTTP 调用 full 模式的 float32 试跑并打印回退批号")
     parser.add_argument("--url", default="http://localhost:8000")
     args = parser.parse_args()
 
@@ -54,9 +57,13 @@ def main() -> None:
         common = {k: v for k, v in payload.items() if k != "batches"}
         full = train(batches=engine_batches, mode="full", keep_layers=None, **common)
         ckpt = train(batches=engine_batches, mode="checkpoint", keep_layers=[2], **common)
+        f32 = train(batches=engine_batches, mode="full", keep_layers=None,
+                    float32_compute=True, **common)
         report = {
             "full": {"peak": full.peak_bytes, "recompute": full.recompute_count},
             "checkpoint": {"peak": ckpt.peak_bytes, "recompute": ckpt.recompute_count},
+            "full_float32": {"peak": f32.peak_bytes,
+                             "fallback_batches": f32.fallback_batches},
             "losses_equal": np.array_equal(
                 np.asarray(full.losses), np.asarray(ckpt.losses)
             ),
@@ -67,6 +74,18 @@ def main() -> None:
     import httpx
 
     with httpx.Client(base_url=args.url, timeout=30) as http:
+        if args.float32:
+            resp = http.post("/train", json={**payload, "mode": "full",
+                                             "float32_compute": True})
+            resp.raise_for_status()
+            body = resp.json()
+            print(json.dumps({
+                "fallback_batches": body["fallback_batches"],
+                "peak_activation_bytes": body["peak_activation_bytes"],
+                "losses": body["losses"],
+            }, indent=2, ensure_ascii=False))
+            return
+
         compare_payload = {k: v for k, v in payload.items() if k != "mode"}
         compare_payload["keep_layers"] = [2]
         resp = http.post("/train/compare", json=compare_payload)

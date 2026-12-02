@@ -16,7 +16,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from .model import NUM_WEIGHT_LAYERS, TrainResult, train
+from .model import NUM_WEIGHT_LAYERS, NonFiniteResultError, TrainResult, train
 
 app = FastAPI(
     title="训练试跑 API（激活留存 / 重算对比）",
@@ -46,6 +46,11 @@ class TrainRequest(BaseModel):
     num_classes: Optional[int] = Field(None, description="类别数；缺省由标签自动推断")
     keep_prob: float = Field(0.5, description="dropout 保留概率，范围 (0, 1]")
     learning_rate: float = Field(0.01, description="SGD 学习率")
+    float32_compute: bool = Field(
+        False,
+        description="仅 full 模式可用：前向/反传使用 float32 工作副本（权重仍以 "
+        "float64 保存、SGD 仍为 float64）；出现非有限值时自动以 float64 重跑本批",
+    )
 
     @field_validator("mode")
     @classmethod
@@ -80,6 +85,7 @@ def _serialize(result: TrainResult) -> dict:
         "peak_activation_bytes": result.peak_bytes,
         "recompute_count": result.recompute_count,
         "layer_sizes": result.layer_sizes,
+        "fallback_batches": result.fallback_batches,
     }
 
 
@@ -100,7 +106,10 @@ def run_train(req: TrainRequest) -> dict:
             num_classes=req.num_classes,
             keep_prob=req.keep_prob,
             learning_rate=req.learning_rate,
+            float32_compute=req.float32_compute,
         )
+    except NonFiniteResultError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _serialize(result)

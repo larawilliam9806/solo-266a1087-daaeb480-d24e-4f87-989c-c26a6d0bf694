@@ -3,8 +3,49 @@
 import numpy as np
 import pytest
 
-from app.model import NUM_WEIGHT_LAYERS, train
+from app.model import (
+    NUM_WEIGHT_LAYERS,
+    NonFiniteResultError,
+    _draw_mask,
+    train,
+)
 from app.memory import MemoryTracker
+import app.model as model_mod
+
+
+# 种子 318 下，第 3 批的第一层 dropout 掩码整层为 0（见 test 内断言）。
+# 大输入在 float32 中产生 inf 后 inf*0=NaN，在 float64 中有限值*0=0，
+# 因此该批 float32 尝试必失败、float64 重跑必成功。
+FALLBACK_SEED = 318
+FALLBACK_HIDDEN = [2, 4, 4, 4]
+FALLBACK_KEEP_PROB = 0.25
+
+
+def _fallback_batches(n_batches=3, big_batch_index=2, scale_big=1e39,
+                      batch_size=8, input_dim=4, num_classes=3):
+    rng = np.random.default_rng(100 + FALLBACK_SEED)
+    batches = []
+    for i in range(n_batches):
+        scale = scale_big if i == big_batch_index else 1.0
+        batches.append({
+            "x": rng.normal(size=(batch_size, input_dim)) * scale,
+            "y": rng.integers(0, num_classes, size=batch_size),
+        })
+    return batches, num_classes
+
+
+def _assert_first_layer_mask_all_zero(seed, n_batches, batch_index):
+    layer_sizes = [4, *FALLBACK_HIDDEN, 3]
+    rng = np.random.default_rng(seed)
+    for fan_in, fan_out in zip(layer_sizes[:-1], layer_sizes[1:]):
+        rng.normal(scale=np.sqrt(2.0 / fan_in), size=(fan_in, fan_out))
+    target = None
+    for i in range(n_batches):
+        masks = [_draw_mask(rng, (8, layer_sizes[l]), FALLBACK_KEEP_PROB)
+                 for l in range(1, NUM_WEIGHT_LAYERS)]
+        if i == batch_index:
+            target = masks[0]
+    assert np.all(target == 0.0)
 
 
 def _make_batches(seed=0, n_batches=4, batch_size=8, input_dim=10, num_classes=5):
@@ -231,3 +272,181 @@ def test_losses_are_finite_and_decreasing_on_easy_task():
     for res in (full, ckpt):
         assert all(np.isfinite(res.losses))
         assert res.losses[-1] < res.losses[0]
+
+
+# --------------------------------------------------------------------------- #
+# float32 试跑与非有限值回退
+# --------------------------------------------------------------------------- #
+def _f32_common(seed=0, **overrides):
+    common = dict(
+        seed=seed, hidden_sizes=[16, 16, 16, 16], num_classes=5,
+        keep_prob=0.5, learning_rate=0.01,
+    )
+    common.update(overrides)
+    return common
+
+
+def test_float32_runs_without_fallback_on_normal_inputs():
+    batches, num_classes = _make_batches(seed=1, n_batches=4)
+    res = train(batches=batches, mode="full", keep_layers=None,
+                float32_compute=True, **_f32_common(num_classes=num_classes))
+    assert res.fallback_batches == []
+    assert all(np.isfinite(res.losses))
+    assert len(res.weights) == NUM_WEIGHT_LAYERS
+    # 权重始终以 float64 保存
+    for p in res.weights:
+        assert np.asarray(p["W"]).dtype == np.float64
+        assert np.asarray(p["b"]).dtype == np.float64
+
+
+def test_float32_peak_bytes_are_half_of_float64():
+    batches, num_classes = _make_batches(seed=2, n_batches=2)
+    common = _f32_common(seed=2, num_classes=num_classes)
+    f32 = train(batches=batches, mode="full", keep_layers=None,
+                float32_compute=True, **common)
+    f64 = train(batches=batches, mode="full", keep_layers=None,
+                float32_compute=False, **common)
+    assert f32.peak_bytes * 2 == f64.peak_bytes
+    # 按公式核对：a0..a4 + z1..z5 + m1..m4，每元素 4 字节
+    b = batches[0]["x"].shape[0]
+    dims = [batches[0]["x"].shape[1], 16, 16, 16, 16, num_classes]
+    expected = b * 4 * (sum(dims[:-1]) + sum(dims[1:]) + sum(dims[1:-1]))
+    assert f32.peak_bytes == expected
+
+
+def test_float32_checkpoint_combo_rejected():
+    batches, num_classes = _make_batches(seed=3)
+    with pytest.raises(ValueError):
+        train(batches=batches, mode="checkpoint", keep_layers=[2],
+              float32_compute=True, **_f32_common(num_classes=num_classes))
+
+
+def test_float32_fallback_reruns_batch_in_float64_and_lists_batch():
+    batches, num_classes = _fallback_batches()
+    _assert_first_layer_mask_all_zero(FALLBACK_SEED, len(batches), 2)
+    common = dict(seed=FALLBACK_SEED, hidden_sizes=FALLBACK_HIDDEN,
+                  num_classes=num_classes, keep_prob=FALLBACK_KEEP_PROB,
+                  learning_rate=0.01)
+    res = train(batches=batches, mode="full", keep_layers=None,
+                float32_compute=True, **common)
+    assert res.fallback_batches == [3]
+    assert all(np.isfinite(res.losses))
+    for p in res.weights:
+        assert np.all(np.isfinite(np.asarray(p["W"])))
+        assert np.all(np.isfinite(np.asarray(p["b"])))
+
+
+def test_failed_float32_attempt_counts_toward_peak_bytes():
+    batches, num_classes = _fallback_batches()
+    common = dict(seed=FALLBACK_SEED, hidden_sizes=FALLBACK_HIDDEN,
+                  num_classes=num_classes, keep_prob=FALLBACK_KEEP_PROB,
+                  learning_rate=0.01)
+    res_fb = train(batches=batches, mode="full", keep_layers=None,
+                   float32_compute=True, **common)
+    res_f64 = train(batches=batches, mode="full", keep_layers=None,
+                    float32_compute=False, **common)
+    # 回退批的 float64 重跑峰值高于失败的 float32 尝试，最终峰值等于纯 f64
+    assert res_fb.peak_bytes == res_f64.peak_bytes
+    # 失败尝试自身（float32）的峰值也确实被记录过：成功批只有 f32 峰值，
+    # 若失败尝试未计入，整体峰值会停留在更小的 f32 数值上
+    f32_only = train(
+        batches=[batches[0], batches[1]], mode="full", keep_layers=None,
+        float32_compute=True, **common,
+    )
+    assert f32_only.peak_bytes < res_fb.peak_bytes
+
+
+def test_all_fallback_is_bitwise_equal_to_pure_float64():
+    # 强制每批 float32 尝试判定为非有限 => 每批都以 float64 重跑，
+    # 同种子同输入下结果必须与默认 float64 路径按位一致
+    batches, num_classes = _fallback_batches()
+    common = dict(seed=FALLBACK_SEED, hidden_sizes=FALLBACK_HIDDEN,
+                  num_classes=num_classes, keep_prob=FALLBACK_KEEP_PROB,
+                  learning_rate=0.01)
+    orig = model_mod._run_full_attempt
+
+    def force_fail(X, y, params64, masks64, tracker, compute_dtype,
+                   learning_rate):
+        loss, grads, finite = orig(X, y, params64, masks64, tracker,
+                                   compute_dtype, learning_rate)
+        if compute_dtype == np.float32:
+            return loss, grads, False
+        return loss, grads, finite
+
+    model_mod._run_full_attempt = force_fail
+    try:
+        forced = train(batches=batches, mode="full", keep_layers=None,
+                       float32_compute=True, **common)
+    finally:
+        model_mod._run_full_attempt = orig
+    pure = train(batches=batches, mode="full", keep_layers=None,
+                 float32_compute=False, **common)
+    assert forced.fallback_batches == [1, 2, 3]
+    assert forced.losses == pure.losses
+    for p1, p2 in zip(forced.weights, pure.weights):
+        assert np.array_equal(np.asarray(p1["W"]), np.asarray(p2["W"]))
+        assert np.array_equal(np.asarray(p1["b"]), np.asarray(p2["b"]))
+
+
+def test_fallback_does_not_change_rng_mask_sequence():
+    from unittest.mock import MagicMock
+
+    batches, num_classes = _fallback_batches()
+    common = dict(seed=FALLBACK_SEED, hidden_sizes=FALLBACK_HIDDEN,
+                  num_classes=num_classes, keep_prob=FALLBACK_KEEP_PROB,
+                  learning_rate=0.01)
+
+    def run_with_counting_rng(force_fail):
+        real = np.random.default_rng(common["seed"])
+        calls = {"normal": 0, "binomial": 0}
+        wrapped = MagicMock(wraps=real)
+
+        def fake_normal(*a, **k):
+            calls["normal"] += 1
+            return real.normal(*a, **k)
+
+        def fake_binomial(*a, **k):
+            calls["binomial"] += 1
+            return real.binomial(*a, **k)
+
+        wrapped.normal.side_effect = fake_normal
+        wrapped.binomial.side_effect = fake_binomial
+        orig_rng = np.random.default_rng
+        orig_attempt = model_mod._run_full_attempt
+        np.random.default_rng = lambda seed: wrapped
+        if force_fail:
+            def ff(X, y, p64, m64, tr, compute_dtype, learning_rate):
+                loss, grads, finite = orig_attempt(
+                    X, y, p64, m64, tr, compute_dtype, learning_rate)
+                if compute_dtype == np.float32:
+                    return loss, grads, False
+                return loss, grads, finite
+            model_mod._run_full_attempt = ff
+        try:
+            res = train(batches=batches, mode="full", keep_layers=None,
+                        float32_compute=True, **common)
+        finally:
+            np.random.default_rng = orig_rng
+            model_mod._run_full_attempt = orig_attempt
+        return res, calls
+
+    ok_res, ok_calls = run_with_counting_rng(False)
+    fb_res, fb_calls = run_with_counting_rng(True)
+    # 初始化 5 次 normal + 每批 4 次掩码 binomial；回退不允许多抽任何随机数
+    assert ok_calls == fb_calls == {"normal": 5, "binomial": len(batches) * 4}
+    assert ok_res.fallback_batches == [3]
+    assert fb_res.fallback_batches == [1, 2, 3]
+
+
+def test_float64_rerun_still_nonfinite_raises_with_batch_number():
+    # 常量 1e308 为有限输入，但两层矩阵乘后 float64 也必溢出
+    bad = [
+        {"x": np.ones((8, 4)), "y": np.zeros(8, dtype=int)},
+        {"x": np.ones((8, 4)) * 1e308, "y": np.zeros(8, dtype=int)},
+    ]
+    common = dict(seed=FALLBACK_SEED, hidden_sizes=FALLBACK_HIDDEN,
+                  num_classes=3, keep_prob=FALLBACK_KEEP_PROB,
+                  learning_rate=0.01)
+    with pytest.raises(NonFiniteResultError, match="第 2 批"):
+        train(batches=bad, mode="full", keep_layers=None,
+              float32_compute=True, **common)

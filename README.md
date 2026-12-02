@@ -6,7 +6,30 @@
 - 网络：输入 → `[全连接 → ReLU → Dropout] × 4` → 全连接 → Softmax 交叉熵
 - 共 **5 个权重层**（编号 1..5），层 1..4 为隐藏层（ReLU + inverted dropout），
   层 5 为输出层；优化器为固定学习率 SGD，权重 He 正态初始化、偏置置零
-- 所有计算使用 `float64`，相同种子与批次下两种模式结果按位一致
+- 默认全部计算使用 `float64`，相同种子与批次下两种模式结果按位一致
+- `full` 模式可选 `float32_compute`：前向/反传改用 `float32` 工作副本试跑，
+  权重始终以 `float64` 保存、SGD 始终在 `float64` 下更新；出现非有限值自动
+  以 `float64` 重跑本批（见下节）
+
+## float32 试跑与非有限值回退（仅 `full` 模式）
+
+`"float32_compute": true` 让每批先以 `float32` 做前向与反传（输入、掩码、
+权重各制作一份 float32 工作副本），适合更快试跑较宽的网络。语义约定：
+
+- **权重与优化器不变**：权重主副本始终是 `float64`；float32 反传得到的梯度
+  先转回 `float64`，SGD 更新仍在 `float64` 下进行。
+- **非有限值判定**：前向结果（tracker 登记的全部激活/掩码/输入）、损失、
+  梯度或候选权重（SGD 更新后的 W/b）任一出现 `NaN`/`±Inf`，本次尝试作废。
+- **回退重跑**：释放失败尝试的全部张量后，用**本批开始时的权重快照**与
+  **同一组 dropout 掩码**以 `float64` 重跑本批。每批只采用成功那次尝试的
+  损失与权重更新；掩码每批只抽样一次、重跑绝不重新抽样，因此回退**不会**
+  改变后续批次的掩码序列。
+- **双重失败**：`float64` 重跑仍出现非有限值时返回 HTTP `422`，错误信息
+  指出批号（从 1 开始）。
+- **响应字段** `fallback_batches`：发生回退的批号列表（无回退为 `[]`）。
+- **字节峰值**：仍只统计激活与 dropout 掩码；失败的 float32 尝试在释放前
+  也登记过张量，其字节峰值同样计入（峰值不回落）。
+- `checkpoint` 模式与 `/train/compare` 不接受该选项，行为与此前完全一致。
 
 ## 两种激活留存模式
 
@@ -50,10 +73,12 @@ docker compose up --build
 | `num_classes` | int / null | 类别数，缺省由标签自动推断 |
 | `keep_prob` | float | dropout 保留概率，范围 `(0, 1]`，默认 0.5 |
 | `learning_rate` | float | SGD 学习率，默认 0.01 |
+| `float32_compute` | bool | 仅 `full` 模式可用，默认 `false`。`true` 时前向/反传用 float32 工作副本，权重仍为 float64、SGD 仍为 float64；非有限值自动以 float64 重跑本批 |
 
 响应体：`losses`（逐步损失）、`final_weights`（各层 W/b）、
 `peak_activation_bytes`（激活与掩码合计字节峰值）、`recompute_count`（累计重算
-次数）、`layer_sizes`。
+次数）、`layer_sizes`、`fallback_batches`（float32 试跑中回退到 float64 的
+批号列表，默认路径恒为 `[]`）。
 
 ### `POST /train/compare`
 
@@ -97,6 +122,39 @@ curl -s localhost:8000/train/compare -H 'Content-Type: application/json' -d '{
   ],
   "keep_layers": [2]
 }'
+
+# float32 试跑（仅 full）：正常时 fallback_batches 为 []
+curl -s localhost:8000/train -H 'Content-Type: application/json' -d '{
+  "seed": 42,
+  "batches": [
+    {"x": [[0.1, -0.2], [0.3, 0.4]], "y": [0, 1]},
+    {"x": [[-0.5, 0.2], [0.7, -0.1]], "y": [1, 0]}
+  ],
+  "mode": "full",
+  "float32_compute": true
+}'
+```
+
+Python 调用示例（`pip install httpx`）：
+
+```python
+import httpx
+
+payload = {
+    "seed": 7,
+    "batches": [
+        {"x": [[0.01 * i for i in range(4)] for _ in range(8)],
+         "y": [i % 3 for i in range(8)]},
+    ],
+    "mode": "full",
+    "hidden_sizes": [64, 64, 64, 64],
+    "num_classes": 3,
+    "float32_compute": True,
+}
+r = httpx.post("http://localhost:8000/train", json=payload, timeout=60)
+r.raise_for_status()
+print(r.json()["fallback_batches"])      # [] 表示全程 float32 成功
+print(r.json()["peak_activation_bytes"])
 ```
 
 也可不经 HTTP 直接跑引擎对比：
@@ -110,7 +168,8 @@ python examples/run_demo.py            # 走 HTTP（需先启动服务）
 
 ```bash
 pip install -r requirements.txt
-pytest                       # 21 个用例：数值一致性、重算计数、RNG、内存口径、API
+pytest                       # 34 个用例：数值一致性、重算计数、RNG、内存口径、
+                             # float32 回退语义与 API
 uvicorn app.main:app --reload
 ```
 

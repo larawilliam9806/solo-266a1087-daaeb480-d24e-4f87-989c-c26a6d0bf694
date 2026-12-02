@@ -16,6 +16,17 @@ z_l；输出层留存物即 logits），掩码仍在首次前向时一次性生�
 未留存层缺少所需激活时，从前面最近的留存层输出开始重算，重算的临时激活只在
 当前段内存活，段末立即释放。留存层自身不参与重算。
 
+float32 试跑（仅 ``full`` 模式，``float32_compute=True``）
+---------------------------------------------------------
+* 权重主副本始终为 float64，SGD 更新也始终在 float64 下进行；每次尝试把权重、
+  输入与掩码转成 float32 工作副本后再做前向与反传，梯度转回 float64。
+* 前向结果（tracker 登记的全部激活/掩码/输入）、损失、梯度或候选权重一旦出现
+  非有限值，本次尝试作废：释放本尝试的全部张量（其字节峰值已计入），用**本批
+  开始时的权重快照**与**同一组 dropout 掩码**以 float64 重跑本批。
+* 每批只采用成功那次尝试的损失与权重更新；掩码在每批开始时只抽样一次，重跑
+  复用同一掩码、不重新抽样，因此无论是否回退都不改变后续批次的掩码序列。
+* float64 重跑仍出现非有限值时抛出 :class:`NonFiniteResultError`，消息含批号。
+
 随机数约定（保证两种模式逐步一致）
 ----------------------------------
 * 同一个 ``numpy.random.Generator`` 负责权重初始化与所有 dropout 掩码抽样；
@@ -36,6 +47,10 @@ NUM_HIDDEN_LAYERS = 4
 NUM_WEIGHT_LAYERS = 5  # 4 个隐藏层 + 1 个输出层
 
 
+class NonFiniteResultError(RuntimeError):
+    """float32 尝试出现非有限值，且 float64 重跑仍出现非有限值。"""
+
+
 @dataclass
 class TrainResult:
     losses: list[float]
@@ -43,6 +58,7 @@ class TrainResult:
     peak_bytes: int
     recompute_count: int
     layer_sizes: list[int]
+    fallback_batches: list[int]
 
 
 def _init_params(layer_sizes: list[int], rng: np.random.Generator):
@@ -81,9 +97,12 @@ def train(
     num_classes: Optional[int],
     keep_prob: float,
     learning_rate: float,
+    float32_compute: bool = False,
 ) -> TrainResult:
     if mode not in ("full", "checkpoint"):
         raise ValueError("mode 必须是 'full' 或 'checkpoint'")
+    if float32_compute and mode != "full":
+        raise ValueError("float32_compute 仅支持 full 模式")
     if len(hidden_sizes) != NUM_HIDDEN_LAYERS:
         raise ValueError(f"hidden_sizes 长度必须为 {NUM_HIDDEN_LAYERS}")
     if not 0.0 < keep_prob <= 1.0:
@@ -109,8 +128,9 @@ def train(
     tracker = MemoryTracker()
     recompute_count = 0
     losses: list[float] = []
+    fallback_batches: list[int] = []
 
-    for batch in batches:
+    for batch_index, batch in enumerate(batches):
         X = np.asarray(batch["x"], dtype=np.float64)
         y = np.asarray(batch["y"], dtype=np.int64)
         if X.ndim != 2 or X.shape[1] != input_dim:
@@ -120,25 +140,57 @@ def train(
         if y.min() < 0 or y.max() >= num_classes:
             raise ValueError(f"标签必须落在 [0, {num_classes - 1}]")
 
-        # 掩码按层顺序一次性抽取，重算时复用，绝不重新抽样
-        masks = []
-        for l in range(1, NUM_WEIGHT_LAYERS):
-            mask = _draw_mask(rng, (X.shape[0], layer_sizes[l]), keep_prob)
-            masks.append(tracker.allocate(f"m{l}", mask))
+        # 掩码按层顺序一次性抽取（始终为 float64），所有尝试/重跑复用同一份，
+        # 绝不重新抽样，因此回退不会改变后续批次的掩码序列。
+        masks64 = [
+            _draw_mask(rng, (X.shape[0], layer_sizes[l]), keep_prob)
+            for l in range(1, NUM_WEIGHT_LAYERS)
+        ]
+        if not float32_compute:
+            masks = [tracker.allocate(f"m{l}", m) for l, m in enumerate(masks64, start=1)]
+            if mode == "full":
+                loss, grads = _full_batch(X, y, params, masks, tracker)
+            else:
+                loss, grads, batch_recompute = _checkpoint_batch(
+                    X, y, params, masks, keep_set, tracker
+                )
+                recompute_count += batch_recompute
 
-        if mode == "full":
-            loss, grads = _full_batch(X, y, params, masks, tracker)
-        else:
-            loss, grads, batch_recompute = _checkpoint_batch(
-                X, y, params, masks, keep_set, tracker
+            losses.append(loss)
+            _apply_sgd(params, grads, learning_rate)
+            tracker.reset_batch()  # 批次末释放全部遗留激活/掩码
+            continue
+
+        # ---- float32 试跑路径（仅 full 模式）----
+        # 快照本批开始时的 float64 权重，供非有限值回退重跑使用
+        snapshot = [{"W": p["W"].copy(), "b": p["b"].copy()} for p in params]
+
+        loss, grads, finite = _run_full_attempt(
+            X, y, params, masks64, tracker, compute_dtype=np.float32,
+            learning_rate=learning_rate,
+        )
+        if finite:
+            losses.append(loss)
+            _apply_sgd(params, grads, learning_rate)
+            tracker.reset_batch()
+            continue
+
+        # 非有限值：作废本次尝试，释放其全部张量（峰值已计入），回退重跑
+        tracker.reset_batch()
+        fallback_batches.append(batch_index + 1)  # 对外使用从 1 开始的批号
+        params[:] = [{"W": s["W"].copy(), "b": s["b"].copy()} for s in snapshot]
+        # 同一组掩码、本批开始时的权重，以 float64 重跑；掩码仍只复用、不重抽
+        loss, grads, finite = _run_full_attempt(
+            X, y, params, masks64, tracker, compute_dtype=np.float64,
+            learning_rate=learning_rate,
+        )
+        if not finite:
+            raise NonFiniteResultError(
+                f"第 {batch_index + 1} 批在 float32 前向/反传出现非有限值，"
+                "以 float64 重跑后仍存在非有限值"
             )
-            recompute_count += batch_recompute
-
         losses.append(loss)
-        for layer, grad in zip(params, grads):
-            layer["W"] -= learning_rate * grad["W"]
-            layer["b"] -= learning_rate * grad["b"]
-
+        _apply_sgd(params, grads, learning_rate)
         tracker.reset_batch()  # 批次末释放全部遗留激活/掩码
 
     return TrainResult(
@@ -147,7 +199,69 @@ def train(
         peak_bytes=tracker.peak_bytes,
         recompute_count=recompute_count,
         layer_sizes=layer_sizes,
+        fallback_batches=fallback_batches,
     )
+
+
+def _apply_sgd(params: list[dict], grads: list[dict], learning_rate: float) -> None:
+    """float64 SGD 更新：权重主副本始终以 float64 参与更新。"""
+    for layer, grad in zip(params, grads):
+        layer["W"] = layer["W"] - learning_rate * np.asarray(grad["W"], dtype=np.float64)
+        layer["b"] = layer["b"] - learning_rate * np.asarray(grad["b"], dtype=np.float64)
+
+
+def _run_full_attempt(
+    X: np.ndarray,
+    y: np.ndarray,
+    params64: list[dict],
+    masks64: list[np.ndarray],
+    tracker: MemoryTracker,
+    compute_dtype: np.dtype,
+    learning_rate: float,
+):
+    """以指定精度跑一次 full 模式前向/反传，并检查全部产出是否有限。
+
+    权重主副本（float64）不被原地修改：``compute_dtype`` 为 float32 时先制作
+    float32 工作副本，梯度在返回前转回 float64，由调用方执行 float64 SGD。
+    返回 (loss, float64 梯度, 是否全部有限)。
+    """
+    work_params = [
+        {
+            "W": np.asarray(p["W"], dtype=compute_dtype),
+            "b": np.asarray(p["b"], dtype=compute_dtype),
+        }
+        for p in params64
+    ]
+    work_masks = [
+        tracker.allocate(f"m{l}", np.asarray(m, dtype=compute_dtype))
+        for l, m in enumerate(masks64, start=1)
+    ]
+    # 非有限值由下方显式检查并回退处理，尝试内部（含 softmax/对数）不抛告警
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        loss, grads = _full_batch(
+            np.asarray(X, dtype=compute_dtype), y, work_params, work_masks, tracker
+        )
+
+    if not np.isfinite(loss):
+        return loss, grads, False
+    # 前向结果：本尝试登记在 tracker 的全部激活/掩码（含输入）
+    if any(not np.all(np.isfinite(arr)) for arr in tracker._alive.values()):
+        return loss, grads, False
+    # 梯度（工作精度）与 float64 候选权重
+    for layer, grad in zip(work_params, grads):
+        if not (np.all(np.isfinite(grad["W"])) and np.all(np.isfinite(grad["b"]))):
+            return loss, grads, False
+    grads64 = [
+        {"W": np.asarray(g["W"], dtype=np.float64),
+         "b": np.asarray(g["b"], dtype=np.float64)}
+        for g in grads
+    ]
+    for layer, grad in zip(params64, grads64):
+        candidate_W = layer["W"] - learning_rate * grad["W"]
+        candidate_b = layer["b"] - learning_rate * grad["b"]
+        if not (np.all(np.isfinite(candidate_W)) and np.all(np.isfinite(candidate_b))):
+            return loss, grads64, False
+    return loss, grads64, True
 
 
 # --------------------------------------------------------------------------- #
@@ -157,10 +271,11 @@ def _full_batch(X, y, params, masks, tracker: MemoryTracker):
     a_prev = tracker.allocate("a0", X)
     pre_activations: list[np.ndarray] = []
     activations: list[np.ndarray] = []
+    dtype = X.dtype
 
     for l in range(1, NUM_WEIGHT_LAYERS):
         W, b = params[l - 1]["W"], params[l - 1]["b"]
-        z = tracker.allocate(f"z{l}", np.empty((X.shape[0], W.shape[1]), dtype=np.float64))
+        z = tracker.allocate(f"z{l}", np.empty((X.shape[0], W.shape[1]), dtype=dtype))
         np.matmul(a_prev, W, out=z)
         z += b
         a = tracker.allocate(f"a{l}", np.empty_like(z))
@@ -174,7 +289,7 @@ def _full_batch(X, y, params, masks, tracker: MemoryTracker):
     W5, b5 = params[-1]["W"], params[-1]["b"]
     logits = tracker.allocate(
         f"z{NUM_WEIGHT_LAYERS}",
-        np.empty((X.shape[0], W5.shape[1]), dtype=np.float64),
+        np.empty((X.shape[0], W5.shape[1]), dtype=dtype),
     )
     np.matmul(a_prev, W5, out=logits)
     logits += b5
